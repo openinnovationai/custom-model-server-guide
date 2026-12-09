@@ -1,0 +1,48 @@
+{
+  "server_arguments": [
+    {
+      "name": "max_batch_size",
+      "label": "max-batch-size",
+      "required": false,
+      "type": "number",
+      "format": "integer",
+      "default": 32,
+      "min": 1,
+      "max": 512,
+      "desc": "Maximum number of inputs scored in one forward pass."
+    },
+    {
+      "name": "max_length",
+      "label": "max-length",
+      "required": false,
+      "type": "number",
+      "format": "integer",
+      "default": 512,
+      "min": 16,
+      "desc": "Inputs longer than this many tokens are truncated."
+    }
+  ],
+  "inference_arguments": [
+    {
+      "inference_task": "Text Classification",
+      "arguments": [
+        {
+          "name": "top_k",
+          "label": "top_k",
+          "required": false,
+          "type": "number",
+          "format": "integer",
+          "default": 1,
+          "min": 1,
+          "desc": "Number of highest-scoring labels returned per input."
+        }
+      ]
+    }
+  ],
+  "tasks_base_url": [
+    {
+      "inference_task": "Text Classification",
+      "base_url": "/v1/classify"
+    }
+  ]
+}

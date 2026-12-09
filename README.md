@@ -9,6 +9,23 @@ Guide to building Custom Model Server for the OICM platform.
 - Model should be consumed from the path: `"$PVC_PATH"`. Should  follow the provided script: `startup.sh`
 - Model ID for the OpenAI compatible endpoint should be taken as `MODEL_ID` environment variable.
 - Should have relevant health check endpoint, system defaults to `/health`.
+- Should append `$EXTRA_ARGS` (server arguments chosen in the OICM deployment form) to the server command, and use `$NUM_GPUS` for tensor parallelism where relevant.
+
+## Workflow
+
+1. **Build** the image against the requirements below ([examples](examples/)).
+2. **Push** it to a registry the OICM cluster can pull from.
+3. **Onboard** it to OICM with [`onboarding/oicm-model-server.sh`](onboarding/) so it shows up when deploying a model:
+
+```bash
+cd onboarding
+cp .env.example .env                       # OICM host + admin credentials
+./oicm-model-server.sh validate -f examples/vllm/model-server.env
+./oicm-model-server.sh onboard  -f examples/vllm/model-server.env
+./oicm-model-server.sh list
+```
+
+See [onboarding/README.md](onboarding/README.md) for the definition format, server/inference argument schema, and the vLLM, SGLang and custom (non-LLM) examples.
 
 
 ## Example: 
@@ -67,15 +84,39 @@ The `startup.sh` script bootstraps the model server and launches the OpenAI-comp
 | `MODEL_ID`        | ✅ Yes    | Model name exposed on the OpenAI-compatible endpoint (`/v1/models`, etc.)                                                            |
 | `PVC_PATH`        | ✅ Yes    | Path to the mounted volume containing model weights. Injected by the platform.                                                       |
 | `USE_DATA_VOLUME` | No       | When `True`, the model is loaded directly from `$PVC_PATH`. Otherwise, the model is expected at `$PVC_PATH/app/download/base_model`. |
+| `EXTRA_ARGS`      | No       | Server arguments the user set in the OICM deployment form, as CLI flags. Their definitions come from the onboarding `config.json`.  |
+| `NUM_GPUS`        | No       | Number of GPUs allocated to the deployment (use for `--tensor-parallel-size`).                                                       |
 
 
 **Example**:
 
 ```bash
 #!/bin/bash
+# --port 8080            fixed port for the server
+# --model "$PVC_PATH"     fixed path for the model (see examples/vLLM/startup.sh for the full path logic)
+# $EXTRA_ARGS             server arguments configured in OICM at deploy time
 python3 -m vllm.entrypoints.openai.api_server \
   --host=0.0.0.0 \
-  --port=8080 \ # <--------------- Fixed Port for the server
-  --model="$PVC_PATH" \ # <--- Fixed Path for Model
-  --served-model-name=$MODEL_ID
+  --port=8080 \
+  --model="$PVC_PATH" \
+  --served-model-name="$MODEL_ID" \
+  $EXTRA_ARGS
 ```
+
+## Onboarding to OICM
+
+Once the image is pushed, register it with OICM: see **[onboarding/README.md](onboarding/README.md)**.
+
+```
+onboarding/
+├── oicm-model-server.sh          # onboard | validate | list | get | enable | disable | delete
+├── .env.example                  # OICM credentials template
+└── examples/
+    ├── vllm/                     # model-server.env + config.json for examples/vLLM
+    ├── sglang/                   # model-server.env + config.json for examples/SGLang
+    └── custom-text-classifier/   # non-LLM FastAPI server, GPU + CPU images
+```
+
+## Claude Code skill
+
+[`skills/building-custom-model-servers`](skills/building-custom-model-servers/SKILL.md) teaches Claude Code to build, validate and onboard a server following this guide. Copy it to `~/.claude/skills/` to use it.

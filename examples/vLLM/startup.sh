@@ -21,9 +21,19 @@ else
     MODEL_DOWNLOAD_FOLDER="${MODEL_DOWNLOAD_FOLDER:-${DEFAULT_MODEL_DOWNLOAD_FOLDER}}"
 fi
 
+# Tensor parallelism across the GPUs OICM allocates to the deployment
+if [[ -n "${NUM_GPUS:-}" && "${NUM_GPUS}" -gt 0 ]]; then
+    TENSOR_PARALLEL_ARGS="--tensor-parallel-size ${NUM_GPUS}"
+else
+    TENSOR_PARALLEL_ARGS=""
+fi
 
-python3 -m vllm.entrypoints.openai.api_server \
+# EXTRA_ARGS carries the server arguments chosen in the OICM deployment form
+# (defined by the onboarding config.json). Left unquoted on purpose so it splits.
+# shellcheck disable=SC2086
+exec python3 -m vllm.entrypoints.openai.api_server \
   --host=0.0.0.0 \
   --port=8080 \
   --model="$MODEL_DOWNLOAD_FOLDER" \
-  --served-model-name="$MODEL_ID"
+  --served-model-name="$MODEL_ID" \
+  $TENSOR_PARALLEL_ARGS ${EXTRA_ARGS:-}

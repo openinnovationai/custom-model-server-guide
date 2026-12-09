@@ -1,6 +1,6 @@
 ---
 name: building-custom-model-servers
-description: "Use when packaging a Hugging Face or custom ML model as an OICM-compatible custom model server Docker image — especially non-generative models that vLLM/SGLang cannot serve (embeddings, classifiers, decision models, anything with a plain Python inference API), when creating startup.sh / CUDA / multi-arch CPU Dockerfiles against the OICM contract, or when validating an OICM server for port 8080, UID 10000, $PVC_PATH, MODEL_ID, or /health problems. Triggers: container exits before binding, health probe kills pod during slow model load, unbound variable in startup.sh, FastAPI param treated as query arg, torch wheel missing for cu130 or aarch64."
+description: "Use when packaging a Hugging Face or custom ML model as an OICM-compatible custom model server Docker image — especially non-generative models that vLLM/SGLang cannot serve (embeddings, classifiers, decision models, anything with a plain Python inference API), when creating startup.sh / CUDA / multi-arch CPU Dockerfiles against the OICM contract, or when validating an OICM server for port 8080, UID 10000, $PVC_PATH, MODEL_ID, $EXTRA_ARGS, or /health problems, or when onboarding/registering a built image to the OICM model server catalogue (oicm-model-server.sh, model-server.env, config.json server_arguments). Triggers: container exits before binding, health probe kills pod during slow model load, unbound variable in startup.sh, FastAPI param treated as query arg, torch wheel missing for cu130 or aarch64, server not visible in the OICM deployment form, deployment-form arguments ignored."
 ---
 
 # Building Custom Model Servers (OICM)
@@ -9,7 +9,8 @@ description: "Use when packaging a Hugging Face or custom ML model as an OICM-co
 
 Package any HF/custom model as an OICM-compatible server: a small FastAPI app +
 `startup.sh` + one Dockerfile per hardware target, validated against the platform
-contract before push. The reference repo examples cover LLMs and vLLM/SGLang;
+contract before push, then **onboarded** (registered) to OICM so it appears in the
+deployment form. Lifecycle: build → validate → push → onboard → deploy. The reference repo examples cover LLMs and vLLM/SGLang;
 **everything else needs a custom `server.py`** following the same contract.
 
 ## The contract (every item is hard)
@@ -21,6 +22,7 @@ contract before push. The reference repo examples cover LLMs and vLLM/SGLang;
 | Model from `$PVC_PATH` | resolve in `startup.sh` (logic below), never bake into image |
 | `MODEL_ID` on `/v1/models` | read env at runtime; echo it in every inference response |
 | `/health` probe | bind immediately, answer 200 always (see Health section) |
+| Deploy-form args | append `$EXTRA_ARGS` to the server command; `$NUM_GPUS` → tensor parallel |
 
 ## Decide: engine vs custom server
 
@@ -69,7 +71,11 @@ Exit non-zero with a clear message when `MODEL_ID` is unset. Resolve:
 
 - `USE_DATA_VOLUME=True` → `$PVC_PATH`
 - else → `$PVC_PATH/app/download/base_model` (honor `MODEL_DOWNLOAD_FOLDER`, `INIT_CONTAINER_USE_PVC`)
-- `exec python /app/server.py` — `exec` so PID 1 handles signals.
+- `exec python /app/server.py ${EXTRA_ARGS:-}` — `exec` so PID 1 handles signals;
+  `EXTRA_ARGS` (unquoted, `# shellcheck disable=SC2086`) carries the server arguments
+  the user picked in the OICM form. A custom `server.py` must parse them (`argparse`)
+  using the same flag names as the `label`s in the onboarding `config.json`.
+- Engines: add `--tensor-parallel-size $NUM_GPUS` when `NUM_GPUS > 0`.
 
 ## Model-dir discovery
 
@@ -94,6 +100,37 @@ it must never trigger when the platform mount exists.
 7. Multi-arch: `docker buildx build --platform linux/amd64,linux/arm64 … --push`
    (multi-arch cannot `--load` locally; test amd64 via QEMU minimum).
 
+## Onboarding to OICM
+
+A pushed image is invisible to OICM until registered. Use the guide repo's
+`onboarding/oicm-model-server.sh` (bash 3.2+, curl, jq; source:
+https://github.com/openinnovationai/custom-model-server-guide/tree/main/onboarding).
+
+1. Credentials: `cp onboarding/.env.example onboarding/.env` → `OICM_HOST`,
+   `AUTH_BASE_URL`, `APPLICATION_ADMIN_USERNAME`, `APPLICATION_ADMIN_PASSWORD`
+   (application admin; exported env vars override the file — use that in CI).
+2. Copy the closest example dir (`examples/vllm`, `examples/sglang`,
+   `examples/custom-text-classifier`) and edit two files:
+   - `model-server.env`: `MODEL_SERVER_NAME`, `MODEL_SERVER_TAG` (`[A-Za-z0-9.+-]`,
+     name+tag unique), `MODEL_SERVER_FAMILY` (`OICM Default` for custom servers),
+     `TASK_TYPES` (OICM task names, comma-separated), `DEVICES`
+     (`nvidia=img:tag,cpu=img:tag`; devices `nvidia|amd|cpu`), `HEALTH_CHECK_ENDPOINT`,
+     `ENABLE_METRICS` (false unless `/metrics` exists), `MULTINODE_INFERENCE_SUPPORT`.
+   - `config.json`: `server_arguments` (launch flags → `$EXTRA_ARGS`; fields `name`,
+     `label`, `required`, `type` boolean|string|number|dict|list, opt. `default`,
+     `desc`, `options`, `format`+`min`/`max`), `inference_arguments` (per-task request
+     params), `tasks_base_url` (gateway route per task: `/v1`, `/v1/embeddings`, or the
+     custom route such as `/v1/classify`). Every task listed must be in `TASK_TYPES`.
+3. `./oicm-model-server.sh validate -f <dir>/model-server.env` — offline, prints payload.
+4. `./oicm-model-server.sh onboard -f <dir>/model-server.env` (`-y` for CI, `-k`
+   self-signed TLS). Then `list`; manage with `get|enable|disable|delete <ID>`.
+
+New image version → new tag + new registration, then `disable` the old one.
+Under the hood: Keycloak password grant on
+`$AUTH_BASE_URL/realms/admin/protocol/openid-connect/token` (client `admin`), then
+`POST $OICM_HOST/api/v1/model_servers`; `GET …/model_servers/summary`,
+`PATCH …/{id}` `{"enabled": bool}`, `DELETE …/{id}`.
+
 ## Common mistakes
 
 | Mistake | Fix |
@@ -105,4 +142,9 @@ it must never trigger when the platform mount exists.
 | 1.4GB CPU image suddenly 4GB+ | you installed torch from default PyPI; use the `cpu` wheel index |
 | torch pin fails to resolve on arm64/cu130 | verify wheel exists first (curl the index) |
 | `ENV HOME /home/runner` warnings | modern `ENV HOME=/home/runner` format |
+| server args set in OICM have no effect | `startup.sh` drops `$EXTRA_ARGS`; append it to the server command |
+| image built and pushed but not selectable in OICM | it was never onboarded; run `oicm-model-server.sh onboard` |
+| onboard fails: already registered | name+tag are unique; bump `MODEL_SERVER_TAG` |
+| onboard 422 / validate errors on task | task names must match OICM's list exactly (`Text Generation`, not `text-generation`) |
+| deployment pending forever after onboarding | cluster can't pull the `DEVICES` image (registry auth, air gap, wrong tag) |
 | image works locally, dies on platform | model baked into image instead of `$PVC_PATH`, or `MODEL_ID` unset — both are mounted/injected per deployment |
