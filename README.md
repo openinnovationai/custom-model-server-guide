@@ -8,8 +8,10 @@ Guide to building Custom Model Server for the OICM platform.
 - Should be non-root user with `UID 10000`
 - Model should be consumed from the path: `"$PVC_PATH"`. Should  follow the provided script: `startup.sh`
 - Model ID for the OpenAI compatible endpoint should be taken as `MODEL_ID` environment variable.
-- Should have relevant health check endpoint, system defaults to `/health`.
+- Should have a health check endpoint that returns 200 only once the model is ready to serve. Defaults to `/health`, configurable at onboarding.
 - Should append `$EXTRA_ARGS` (server arguments chosen in the OICM deployment form) to the server command, and use `$NUM_GPUS` for tensor parallelism where relevant.
+
+Everything else (base image, startup script, health check path, deployment-form arguments) is yours to change: see **[CUSTOMIZING.md](CUSTOMIZING.md)** for what you can change, how OICM uses it, and examples.
 
 ## Workflow
 
@@ -75,7 +77,7 @@ ENTRYPOINT ["/app/startup.sh"]
 
 ### Startup Script
 
-The `startup.sh` script bootstraps the model server and launches the OpenAI-compatible API server. Copy it into your image as shown in the Dockerfile example above.
+The `startup.sh` script bootstraps the model server and launches the OpenAI-compatible API server. Copy it into your image as shown in the Dockerfile example above. You can change it freely as long as it keeps the hard requirements: see [CUSTOMIZING.md](CUSTOMIZING.md#1-the-startup-script-startupsh) for examples.
 
 **Environment Variables:**
 

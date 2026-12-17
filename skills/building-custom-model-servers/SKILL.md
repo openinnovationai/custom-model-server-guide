@@ -1,6 +1,6 @@
 ---
 name: building-custom-model-servers
-description: "Use when packaging a Hugging Face or custom ML model as an OICM-compatible custom model server Docker image — especially non-generative models that vLLM/SGLang cannot serve (embeddings, classifiers, decision models, anything with a plain Python inference API), when creating startup.sh / CUDA / multi-arch CPU Dockerfiles against the OICM contract, or when validating an OICM server for port 8080, UID 10000, $PVC_PATH, MODEL_ID, $EXTRA_ARGS, or /health problems, or when onboarding/registering a built image to the OICM model server catalogue (oicm-model-server.sh, model-server.env, config.json server_arguments). Triggers: container exits before binding, health probe kills pod during slow model load, unbound variable in startup.sh, FastAPI param treated as query arg, torch wheel missing for cu130 or aarch64, server not visible in the OICM deployment form, deployment-form arguments ignored."
+description: "Use when packaging a Hugging Face or custom ML model as an OICM-compatible custom model server Docker image — especially non-generative models that vLLM/SGLang cannot serve (embeddings, classifiers, decision models, anything with a plain Python inference API), when creating startup.sh / CUDA / multi-arch CPU Dockerfiles against the OICM contract, or when validating an OICM server for port 8080, UID 10000, $PVC_PATH, MODEL_ID, $EXTRA_ARGS, or /health problems, when deciding what can be customized (startup script, health check endpoint, deployment-form arguments, STARTUP_COMMAND), or when onboarding/registering a built image to the OICM model server catalogue (oicm-model-server.sh, model-server.env, config.json server_arguments). Triggers: container exits before binding, health probe kills pod during slow model load, unbound variable in startup.sh, FastAPI param treated as query arg, torch wheel missing for cu130 or aarch64, server not visible in the OICM deployment form, deployment-form arguments ignored, deployment never becomes ready, requests fail right after the pod turns ready."
 ---
 
 # Building Custom Model Servers (OICM)
@@ -21,8 +21,25 @@ deployment form. Lifecycle: build → validate → push → onboard → deploy. 
 | Non-root UID `10000` | `useradd --uid 10000 runner`, `USER runner`, `passwd -l root` |
 | Model from `$PVC_PATH` | resolve in `startup.sh` (logic below), never bake into image |
 | `MODEL_ID` on `/v1/models` | read env at runtime; echo it in every inference response |
-| `/health` probe | bind immediately, answer 200 always (see Health section) |
+| Health probe (`/health` by default) | GET on port 8080, 200 only when the model can serve (see Health section) |
 | Deploy-form args | append `$EXTRA_ARGS` to the server command; `$NUM_GPUS` → tensor parallel |
+
+## What the developer may change
+
+Everything outside the contract is free. Full guide with examples:
+https://github.com/openinnovationai/custom-model-server-guide/blob/main/CUSTOMIZING.md
+
+| Knob | Where | Notes |
+|---|---|---|
+| Startup logic | `startup.sh` (the image `ENTRYPOINT`) | Free: fixed flags, env vars, chat templates, picking a GGUF file, custom Python server. Must find the model, bind `0.0.0.0:8080`, append `$EXTRA_ARGS`, `exec` the server. Put fixed flags **before** `$EXTRA_ARGS` so user values win. |
+| Health check path | `HEALTH_CHECK_ENDPOINT` in `model-server.env` | Default `/health`. Regex `^/[a-zA-Z0-9/_-]+$`: no `?`, no dots. e.g. `/health`, `/health-check` (Ray Serve), `/v1/models`. |
+| Deployment-form args | `config.json` `server_arguments` | Become flags in `$EXTRA_ARGS` (see Onboarding). |
+| Tasks / routes / devices / metrics | `TASK_TYPES`, `tasks_base_url`, `DEVICES`, `ENABLE_METRICS` | |
+| `STARTUP_COMMAND` | `model-server.env` | Stored and validated (must contain `$MODEL_DOWNLOAD_FOLDER`, `$MODEL_ID`, `$NUM_GPUS`, `$EXTRA_ARGS`) but **deployments ignore it today**: the pod runs the image `ENTRYPOINT`. Leave it unset; put logic in `startup.sh`. |
+
+Env vars every deployment gets: `MODEL_ID`, `PVC_PATH` (`/pvc-home` or
+`/data-volume`), `USE_DATA_VOLUME`, `INIT_CONTAINER_USE_PVC`, `MODEL_DOWNLOAD_PATH`,
+`NUM_GPUS` (empty/0 on CPU), `NUM_NODES`, `EXTRA_ARGS`, `HF_HOME`, `HF_HUB_OFFLINE`.
 
 ## Decide: engine vs custom server
 
@@ -45,11 +62,16 @@ Wheels/images differ per target, so classify first:
 
 ## server.py design
 
-- **Health**: bind the port the instant the process starts; load checkpoints in a
-  **background thread**. `/health` returns 200 immediately with a `loaded` list and
-  `detail` error field; a lazy, locked loader keeps requests correct if they arrive
-  before preload finishes. Loading before binding = pod killed by probes before
-  the port opens.
+- **Health**: OICM turns `HEALTH_CHECK_ENDPOINT` into a Kubernetes **readiness
+  probe only** (no liveness): `GET :8080<path>`, first after 120 s, every 30 s,
+  3 s timeout, unready after 5 failures, 200–399 = ready. Readiness gates traffic
+  (and the inference router) but never restarts the pod; the deployment fails if
+  not ready within the progress deadline (60 min default). So: bind the port
+  immediately, load checkpoints in a **background thread**, return **503 until
+  loaded** and 200 after, with a `loaded` list and `detail` error field. Keep it
+  cheap (no inference, < 3 s under load) and unauthenticated. A lazy, locked
+  loader is still useful so local callers that ignore readiness get correct
+  answers.
 - **Inference**: expose the model's native protocol (e.g. `POST /v1/systemone`) and a
   minimal `/v1/chat/completions` shim if OpenAI-shaped clients must work. Map the
   request `model` field: `MODEL_ID` → auto/route; unknown ids → ignore-and-route.
@@ -73,8 +95,10 @@ Exit non-zero with a clear message when `MODEL_ID` is unset. Resolve:
 - else → `$PVC_PATH/app/download/base_model` (honor `MODEL_DOWNLOAD_FOLDER`, `INIT_CONTAINER_USE_PVC`)
 - `exec python /app/server.py ${EXTRA_ARGS:-}` — `exec` so PID 1 handles signals;
   `EXTRA_ARGS` (unquoted, `# shellcheck disable=SC2086`) carries the server arguments
-  the user picked in the OICM form. A custom `server.py` must parse them (`argparse`)
-  using the same flag names as the `label`s in the onboarding `config.json`.
+  the user picked in the OICM form. A custom `server.py` must parse them (`argparse`).
+  The flag is built from each argument's **`name`** with `_` → `-` (not from `label`):
+  numbers/strings → `--max-batch-size 64`, boolean true → `--flag`, false/null/empty
+  → omitted, undefined names → dropped. Values cannot contain spaces.
 - Engines: add `--tensor-parallel-size $NUM_GPUS` when `NUM_GPUS > 0`.
 
 ## Model-dir discovery
@@ -137,7 +161,10 @@ Under the hood: Keycloak password grant on
 |---|---|
 | Container exits: `INIT_CONTAINER_USE_PVC: unbound variable` | `${VAR:-}` everywhere under `set -u` |
 | `curl` fails right after `docker run` | startup race — poll until port answers |
-| `/health` blocks until model loads; pod restart-loops | bind immediately, preload in background thread |
+| `/health` blocks until model loads; probe times out | bind immediately, preload in background thread, answer 503 meanwhile |
+| requests fail right after the pod turns ready | health route returns 200 before weights are loaded; return 503 until ready |
+| deployment never becomes ready | wrong `HEALTH_CHECK_ENDPOINT` (route 404s), or model load > progress deadline |
+| `STARTUP_COMMAND` changes have no effect | deployments run the image `ENTRYPOINT`; change `startup.sh` and re-tag |
 | FastAPI `Field required` on `request: Request` | import `Request` at module level (annotation eval is module-global) |
 | 1.4GB CPU image suddenly 4GB+ | you installed torch from default PyPI; use the `cpu` wheel index |
 | torch pin fails to resolve on arm64/cu130 | verify wheel exists first (curl the index) |

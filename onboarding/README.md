@@ -68,11 +68,11 @@ export APPLICATION_ADMIN_USERNAME=admin APPLICATION_ADMIN_PASSWORD="$SECRET"
 | `MODEL_SERVER_FAMILY` | No | One of `vLLM`, `SGLang`, `TGI`, `Llama CPP`, `Ray Serve`, `text-embeddings-inference`, `OI Serve`, `Infinity`, `OICM Default`. Use `OICM Default` for your own FastAPI style servers. |
 | `TASK_TYPES` | Yes | Comma separated tasks the server handles, e.g. `Text Generation,Image-Text-to-Text`. Must use OICM's task names (the script lists the valid ones on error). |
 | `DEVICES` | Yes | Comma separated `device=image` pairs. Devices: `nvidia`, `amd`, `cpu`. One image per device. |
-| `HEALTH_CHECK_ENDPOINT` | No | Probe path, default `/health`. |
+| `HEALTH_CHECK_ENDPOINT` | No | Readiness probe path, default `/health`. Letters, digits, `/`, `_`, `-` only. See [how OICM probes it](../CUSTOMIZING.md#2-the-health-check-endpoint). |
 | `MODEL_SERVER_ARGS_JSON` | No | Path to `config.json` (relative to the `.env` file). |
 | `ENABLE_METRICS` | No | `true` if the server exposes Prometheus `/metrics` (vLLM and SGLang do). Default `true`. |
 | `MULTINODE_INFERENCE_SUPPORT` | No | `true` only if your `startup.sh` handles multi-node (`NUM_NODES`, LWS). Default `false`. |
-| `STARTUP_COMMAND` | No | Override the image entrypoint. Must contain `$MODEL_DOWNLOAD_FOLDER`, `$MODEL_ID`, `$NUM_GPUS` and `$EXTRA_ARGS`. Usually leave unset and rely on `startup.sh`. |
+| `STARTUP_COMMAND` | No | Saved with the server; must contain `$MODEL_DOWNLOAD_FOLDER`, `$MODEL_ID`, `$NUM_GPUS` and `$EXTRA_ARGS`. Deployments currently run the image `ENTRYPOINT` and ignore it: leave unset and put start logic in `startup.sh` ([details](../CUSTOMIZING.md#startup_command)). |
 | `LORA_TASKS` | No | Tasks that accept LoRA adapters (subset of `TASK_TYPES`). Needs `lora_config` in `config.json`. |
 | `ENABLED` | No | Register as enabled. Default `true`. |
 
@@ -103,8 +103,10 @@ tunable arguments.
 }
 ```
 
-- **`server_arguments`**: launch flags, keyed by `label` (the flag name
-  without `--`). Values the user sets are handed to the container as
+- **`server_arguments`**: launch flags. The flag is built from `name` with
+  `_` replaced by `-` (`max_model_len` → `--max-model-len`); `label` is what
+  the form shows. Booleans set to true become a bare `--flag`; false or empty
+  values are left out. Values the user sets are handed to the container as
   command-line flags in the **`EXTRA_ARGS`** environment variable, and the
   GPU count in **`NUM_GPUS`**. Your `startup.sh`
   must append `$EXTRA_ARGS` to the server command, as the
@@ -116,7 +118,7 @@ tunable arguments.
   e.g. `/v1` for OpenAI chat completions, `/v1/embeddings`, or your own
   `/v1/classify`. Every task here must also be in `TASK_TYPES`.
 
-Argument fields: `name`, `label` (the CLI flag without `--`), `required`,
+Argument fields: `name` (becomes the CLI flag), `label` (display name), `required`,
 `type` (`boolean`, `string`, `number`, `dict`, `list`); optional `default`,
 `desc`, `options` (dropdown values), and for numbers `format`
 (`integer`/`float`) plus `min`/`max` (only allowed together with `format`).
@@ -151,4 +153,7 @@ a new tag, bump `MODEL_SERVER_TAG`, onboard, then `disable` the old version
 | `HTTP 422` | Payload rejected by the API; run `validate` and compare with this page. |
 | `SSL certificate problem` | Self-signed cluster: pass `-k` or set `OICM_INSECURE=true`. |
 | Server registered but deployments stay pending | Cluster cannot pull the image (registry auth / air gap), or the image breaks the [contract](../README.md#hard-requirements). |
-| Arguments set in the form have no effect | `startup.sh` does not append `$EXTRA_ARGS`. |
+| Arguments set in the form have no effect | `startup.sh` does not append `$EXTRA_ARGS`, or the argument's `name` does not match the server's flag. |
+| Deployment never becomes ready | `HEALTH_CHECK_ENDPOINT` is not a route your server answers with 200. See [CUSTOMIZING.md](../CUSTOMIZING.md#2-the-health-check-endpoint). |
+
+More examples of what you can change (startup script, health check, form arguments): [CUSTOMIZING.md](../CUSTOMIZING.md).
